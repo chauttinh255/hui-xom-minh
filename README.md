@@ -28,3 +28,12 @@ Sửa code trong `src/`, chạy `python3 build.py`, commit cả `index.html`. Gi
 ## Pháp lý (tham khảo)
 
 Nghị định 19/2019/NĐ-CP: có văn bản thỏa thuận, sổ hụi, giấy biên nhận, lãi không quá 20%/năm. App chỉ hỗ trợ ghi chép và nhắc việc, không thu hay giữ tiền hộ.
+
+## Đám mây (Supabase)
+
+- Chủ hụi đăng nhập bằng email + mật khẩu (Supabase Auth). Sổ lưu trong bảng `hui_docs`, bật RLS: mỗi chủ hụi chỉ đọc/ghi sổ của mình.
+- Link riêng của hụi viên dạng `#m=<token 64 ký tự>`. Token trỏ tới một "lát cắt" (`hui_shares`) chỉ gồm phần người đó được xem. Bảng này không đọc trực tiếp được; hụi viên chỉ gọi hàm `get_share(token)`.
+- Sổ đổi thì lát cắt tự cập nhật. Chủ hụi bấm "Thu hồi" để khóa link ngay.
+- Chưa đăng nhập vẫn dùng được như cũ (lưu trong trình duyệt). Đăng nhập lần đầu sẽ hỏi chuyển sổ trên máy lên đám mây.
+- Schema: `supabase/schema.sql`. Khóa trong `src/sb.js` là khóa công khai (publishable), an toàn khi để trong mã nguồn; bảo mật nằm ở RLS.
+- Kiểm thử luồng đám mây không cần tài khoản thật: `python3 tests/cloud_mock.py` (Supabase giả trong Playwright).

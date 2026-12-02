@@ -2502,6 +2502,88 @@ async function pipe(u8,T){return new Uint8Array(await new Response(new Blob([u8]
 async function packSlice(o){const raw=new TextEncoder().encode(JSON.stringify(o));
   return window.CompressionStream?'z'+b64(await pipe(raw,CompressionStream)):'j'+b64(raw)}
 async function unpackDay(s){let u=unb64(s.slice(1));if(s[0]==='z')u=await pipe(u,DecompressionStream);return JSON.parse(new TextDecoder().decode(u))}
+/* ===== Supabase: đăng nhập chủ hụi, lưu sổ trên đám mây, link riêng theo token ===== */
+const SB_URL='https://wffnsekdquvvpuzvmcnq.supabase.co';
+const SB_KEY='sb_publishable_xCKfjK0Ivp-MQRd4tbCrpA_DR5JJLNJ';
+const SB_LS='hui-xom-minh-sb';
+const sbSess=()=>{try{const s=JSON.parse(localStorage.getItem(SB_LS));return s&&s.access_token&&s.refresh_token?s:null}catch(_){return null}};
+const sbSave=s=>{try{s?localStorage.setItem(SB_LS,JSON.stringify(s)):localStorage.removeItem(SB_LS)}catch(_){}};
+function sbErr(j,st){const m=String((j&&(j.msg||j.message||j.error_description||j.error))||'');
+  if(/invalid login/i.test(m))return 'Sai email hoặc mật khẩu.';
+  if(/already registered|already exists/i.test(m))return 'Email này đã có tài khoản. Bấm Đăng nhập.';
+  if(/password/i.test(m)&&/(least|short|weak)/i.test(m))return 'Mật khẩu cần ít nhất 8 ký tự.';
+  if(/rate limit|too many/i.test(m)||st===429)return 'Thử quá nhiều lần. Chờ vài phút rồi thử lại.';
+  if(/email.*(invalid|valid)/i.test(m))return 'Email chưa đúng.';
+  if(/not confirmed/i.test(m))return 'Email chưa xác nhận. Mở thư xác nhận rồi đăng nhập lại.';
+  return m||'Lỗi kết nối ('+st+')'}
+async function sbFetch(path,o={},tok){
+  const h={apikey:SB_KEY,'Content-Type':'application/json',...(o.headers||{})};
+  h.Authorization='Bearer '+(tok||SB_KEY);
+  let r;try{r=await fetch(SB_URL+path,{...o,headers:h})}catch(_){throw {code:'net',message:'Không có mạng.'}}
+  const t=await r.text();let j=null;try{j=t?JSON.parse(t):null}catch(_){}
+  if(!r.ok)throw {code:'http',status:r.status,message:sbErr(j,r.status),body:j};
+  return j}
+const sbAuth={
+  async signUp(email,password){const j=await sbFetch('/auth/v1/signup',{method:'POST',body:JSON.stringify({email,password})});
+    if(j&&j.access_token)return sbSession(j);return null},
+  async signIn(email,password){return sbSession(await sbFetch('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email,password})}))},
+  async refresh(s){return sbSession(await sbFetch('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:s.refresh_token})}))},
+  async signOut(s){try{await sbFetch('/auth/v1/logout',{method:'POST'},s.access_token)}catch(_){}sbSave(null)}
+};
+function sbSession(j){const s={access_token:j.access_token,refresh_token:j.refresh_token,expires_at:Math.floor(Date.now()/1000)+(j.expires_in||3600),uid:(j.user||{}).id,email:(j.user||{}).email};sbSave(s);return s}
+/* Gọi API có token của chủ hụi, tự làm mới khi hết hạn */
+function sbClient(sess){
+  const ensure=async()=>{if(sess.expires_at-60<Date.now()/1000){const n=await sbAuth.refresh(sess);Object.assign(sess,n)}return sess.access_token};
+  return {sess,async req(path,o){try{return await sbFetch(path,o,await ensure())}catch(e){
+    if(e.status===401){const n=await sbAuth.refresh(sess);Object.assign(sess,n);return sbFetch(path,o,sess.access_token)}throw e}}}}
+/* Link riêng của hụi viên: không cần đăng nhập, chỉ gọi hàm get_share bằng token */
+async function sbGetShare(token){
+  if(!/^[0-9a-f]{64}$/.test(token))return null;
+  return sbFetch('/rest/v1/rpc/get_share',{method:'POST',body:JSON.stringify({p_token:token})})}
+
+/* Kho dữ liệu đám mây, cùng giao diện với localBackend */
+async function cloudBackend(sess){
+  const cl=sbClient(sess);
+  const rows=await cl.req('/rest/v1/hui_docs?select=path,data');
+  const shRows=await cl.req('/rest/v1/hui_shares?select=token,doc_path,member_id');
+  let store={};rows.forEach(r=>store[r.path]=r.data);
+  const synced={};for(const p in store)synced[p]=JSON.stringify(store[p]);
+  const shares={};shRows.forEach(r=>{(shares[r.doc_path]=shares[r.doc_path]||{})[r.member_id]=r.token});
+  const subs=[];const fire=()=>subs.forEach(f=>f());
+  const snap=p=>({id:p.split('/').pop(),exists:p in store,data:()=>store[p]});
+  const merge=(a,b)=>{for(const k in b){if(b[k]&&typeof b[k]==='object'&&!Array.isArray(b[k])&&a[k])merge(a[k],b[k]);else a[k]=b[k]}};
+  const be={status:'ok',email:sess.email,shares,afterSync:null,onStatus:null};
+  const setStatus=s=>{be.status=s;if(be.onStatus)be.onStatus(s)};
+  let timer=null,running=false,dirty=false;
+  async function flush(){
+    if(running){dirty=true;return}running=true;dirty=false;
+    try{
+      const ch=[],gone=[];
+      for(const p in store)if(JSON.stringify(store[p])!==synced[p])ch.push(p);
+      for(const p in synced)if(!(p in store))gone.push(p);
+      if(ch.length)await cl.req('/rest/v1/hui_docs?on_conflict=owner,path',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(ch.map(p=>({path:p,data:store[p]})))});
+      ch.forEach(p=>synced[p]=JSON.stringify(store[p]));
+      for(const p of gone){await cl.req('/rest/v1/hui_docs?path=eq.'+encodeURIComponent(p),{method:'DELETE'});delete synced[p];
+        if(shares[p]){await cl.req('/rest/v1/hui_shares?doc_path=eq.'+encodeURIComponent(p),{method:'DELETE'});delete shares[p]}}
+      if(be.afterSync&&ch.length){try{await be.afterSync(ch)}catch(e){ch.forEach(q=>delete synced[q]);throw e}}
+      setStatus('ok')
+    }catch(e){setStatus('err');be.lastError=e;timer=setTimeout(flush,8000)}
+    finally{running=false;if(dirty&&!timer){timer=setTimeout(()=>{timer=null;flush()},400)}}
+  }
+  const save=()=>{setStatus('saving');clearTimeout(timer);timer=setTimeout(()=>{timer=null;flush()},500);fire()};
+  const db={doc:p=>({get:async()=>snap(p),set:async d=>{store[p]=JSON.parse(JSON.stringify(d));save()},update:async d=>{merge(store[p],d);save()},delete:async()=>{delete store[p];save()},onSnapshot:n=>{const f=()=>n(snap(p));subs.push(f);setTimeout(f)}}),
+    collection:c=>({onSnapshot:n=>{const f=()=>n({docs:Object.keys(store).filter(p=>p.startsWith(c+'/')).map(snap)});subs.push(f);setTimeout(f)}})};
+  const user={canEdit:async()=>true,id:async()=>sess.uid,profiles:async()=>({})};
+  const downloads={save:async({filename,data})=>{const u=URL.createObjectURL(data instanceof Blob?data:new Blob([data]));const a=document.createElement('a');a.href=u;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),4000)}};
+  addEventListener('beforeunload',e=>{if(be.status==='saving'||be.status==='err'){e.preventDefault();e.returnValue=''}});
+  Object.assign(be,{db,user,downloads,cloud:true,empty:()=>!Object.keys(store).length,
+    dump:()=>store,replace:s=>{store=s;save()},flush,
+    async share(path,mid,slice){const r=await cl.req('/rest/v1/hui_shares?on_conflict=owner,doc_path,member_id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=representation'},body:JSON.stringify({doc_path:path,member_id:mid,slice})});
+      const t=r[0].token;(shares[path]=shares[path]||{})[mid]=t;return t},
+    async unshare(path,mid){const t=(shares[path]||{})[mid];if(!t)return;await cl.req('/rest/v1/hui_shares?token=eq.'+t,{method:'DELETE'});delete shares[path][mid]},
+    async pushShares(path,slices){for(const mid in shares[path]||{}){if(slices[mid])await cl.req('/rest/v1/hui_shares?token=eq.'+shares[path][mid],{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({slice:slices[mid]})});else await be.unshare(path,mid)}}
+  });
+  return be}
 /* ===== Trang của hụi viên ===== */
 /* Mâm hụi phía hụi viên: tên và hụi sống/chết, không có công nợ của ai */
 function memberTable(s,won){
@@ -2560,7 +2642,7 @@ const bankName=b=>(BANKS.find(x=>x[0]===b)||[0,b||''])[1];
 let db=null,user=null,downloads=null,me=null,admin=false,demo=false,booted=false,offline=false;
 let real={days:[],bids:{},claims:{},joins:{}},mem=null;
 const ui={tab:'home',dayId:null,ky:0,payMid:null,sim:{M:5000000,N:12,period:'month',frac:45,save:6,fee:0,risk:1},draft:{},demoRole:'admin'};
-let view=null,local=null,viewError='';
+let view=null,local=null,viewError='',cloud=null,shareTok='',cloudMsg='';
 const S=()=>demo?mem:real;
 const isAdmin=()=>demo?ui.demoRole==='admin':admin;
 const myId=()=>demo?'demo-me':me;
@@ -2724,13 +2806,14 @@ function vMembers(d){
   h+='<h2>Danh sách hụi viên ('+d.members.length+')</h2><div class="panel roster">';
   const o=openedCount(d);
   d.members.forEach((m,i)=>{let lateN=0;for(let k=1;k<=o;k++)if(dueAmt(d,k,m.id)&&late(d,k,m.id))lateN++;const j=wonAt(d,m.id);
-    h+='<div class="item"><div class="who">'+face(i)+'<div><b>'+esc(m.name)+'</b> '+(j?'<span class="badge">Hụi chết K'+j+'</span>':'<span class="badge g">Hụi sống</span>')+'<div class="muted">'+(m.acc?esc(bankName(m.bin))+' · '+maskAcc(m.acc):'Chưa có tài khoản ngân hàng')+(WEB?'':' · '+(m.uid?'Đã gắn đăng nhập':'Chưa đăng nhập'))+(lateN?' · <span class="bad">trễ '+lateN+' kỳ</span>':'')+'</div></div></div>'+(isAdmin()?'<div class="row">'+(WEB?'<button class="sm" data-act="mlink" data-v="'+m.id+'">Link riêng</button>':'')+'<button class="ghost sm" data-act="editm" data-v="'+m.id+'">Sửa</button></div>':'')+'</div>'});
+    h+='<div class="item"><div class="who">'+face(i)+'<div><b>'+esc(m.name)+'</b> '+(j?'<span class="badge">Hụi chết K'+j+'</span>':'<span class="badge g">Hụi sống</span>')+'<div class="muted">'+(m.acc?esc(bankName(m.bin))+' · '+maskAcc(m.acc):'Chưa có tài khoản ngân hàng')+(WEB?'':' · '+(m.uid?'Đã gắn đăng nhập':'Chưa đăng nhập'))+(lateN?' · <span class="bad">trễ '+lateN+' kỳ</span>':'')+'</div></div></div>'+(isAdmin()?'<div class="row">'+(WEB?'<button class="sm" data-act="mlink" data-v="'+m.id+'">Link riêng</button>'+(cloud&&(cloud.shares['hui/'+d.id]||{})[m.id]?'<button class="ghost sm" data-act="munlink" data-v="'+m.id+'">Thu hồi</button>':''):'')+'<button class="ghost sm" data-act="editm" data-v="'+m.id+'">Sửa</button></div>':'')+'</div>'});
   h+='</div>';
   if(isAdmin()&&WEB)h+=webBox();
   if(isAdmin())h+='<div class="row"><button data-act="new">+ Tạo dây hụi mới</button><button class="ghost" data-act="del">Xóa dây này</button></div>';
   if(isAdmin()&&!WEB)h+='<div class="note">Trang này chỉ chủ hụi xem được. Link riêng cho hụi viên tạo ở bản web. Chuyển sổ sang bản web: tải bản sao lưu ở đây rồi bấm Khôi phục bên đó.</div><div class="row"><button class="ghost" data-act="backup">Tải bản sao lưu</button></div>';
   return h}
-const webBox=()=>'<div class="grid2"><div class="card"><h4>Link riêng từng người</h4><div class="muted">Bấm "Link riêng" cạnh tên rồi nhắn riêng cho đúng người. Họ thấy mâm hụi, tên bà con và phần của mình. Không có số tài khoản của người khác (trừ người họ đang phải chuyển tiền), không biết ai còn nợ. Sổ thay đổi thì gửi link mới.</div></div><div class="card"><h4>Sao lưu sổ</h4><div class="muted">Sổ chỉ nằm trong trình duyệt của máy này. Xóa dữ liệu trình duyệt là mất, nhớ tải bản sao sau mỗi kỳ.</div><div class="row"><button data-act="backup">Tải bản sao lưu</button><label class="btn ghost" style="margin:0">Khôi phục<input type="file" id="restore" accept=".json,application/json" hidden></label></div></div></div>';
+const cloudBox=()=>cloud?'<div class="card" style="margin-top:14px"><h4>Sổ đám mây</h4><div class="muted">Đăng nhập: <b>'+esc(cloud.email)+'</b> · '+({ok:'đã lưu',saving:'đang lưu...',err:'chưa lưu được, đang thử lại'}[cloud.status]||'')+'. Sổ lưu trên máy chủ, mở bằng tài khoản này ở máy nào cũng thấy. Link riêng của hụi viên luôn cập nhật theo sổ.</div><div class="row"><button class="ghost" data-act="cl_out">Đăng xuất</button></div></div>':'<div class="card" style="margin-top:14px"><h4>Đăng nhập để lưu sổ lên đám mây</h4><div class="muted">'+(cloudMsg?'<span class="bad">'+esc(cloudMsg)+'</span> ':'')+'Chưa đăng nhập thì sổ chỉ nằm trong trình duyệt này. Đăng nhập (chủ hụi) để sổ không mất, mở được trên nhiều máy, và link riêng của hụi viên tự cập nhật.</div><label for="cl_em">Email</label><input id="cl_em" type="email" autocomplete="email" inputmode="email"><label for="cl_pw">Mật khẩu (ít nhất 8 ký tự)</label><input id="cl_pw" type="password" autocomplete="current-password"><div class="row"><button data-act="cl_in">Đăng nhập</button><button class="ghost" data-act="cl_up">Tạo tài khoản</button></div></div>';
+const webBox=()=>'<div class="grid2"><div class="card"><h4>Link riêng từng người</h4><div class="muted">Bấm "Link riêng" cạnh tên rồi nhắn riêng cho đúng người. Họ thấy mâm hụi, tên bà con và phần của mình. Không có số tài khoản của người khác (trừ người họ đang phải chuyển tiền), không biết ai còn nợ. '+(cloud?'Link luôn cập nhật theo sổ, không cần gửi lại. Bấm Thu hồi để khóa link.':'Sổ thay đổi thì gửi link mới (đăng nhập ở Đồ nghề để link tự cập nhật).')+'</div></div><div class="card"><h4>Sao lưu sổ</h4><div class="muted">'+(cloud?'Sổ đã lưu trên đám mây. Vẫn nên tải bản sao thỉnh thoảng.':'Sổ chỉ nằm trong trình duyệt của máy này. Xóa dữ liệu trình duyệt là mất, nhớ tải bản sao sau mỗi kỳ.')+'</div><div class="row"><button data-act="backup">Tải bản sao lưu</button><label class="btn ghost" style="margin:0">Khôi phục<input type="file" id="restore" accept=".json,application/json" hidden></label></div></div></div>';
 const joinForm=()=>{const sent=S().joins[myId()];return (sent?'<div class="note" style="margin:0 0 8px">Đã gửi yêu cầu với tên "'+esc(sent.name)+'". Chờ chủ hụi gắn tài khoản.</div>':'')+'<label for="jn">Tên của bạn trong dây hụi</label><input id="jn" data-draft="join" maxlength="60" value="'+esc(ui.draft.join||'')+'"><div class="row"><button data-act="join">Gửi yêu cầu đăng nhập</button></div>'};
 
 function simOut(){
@@ -2746,7 +2829,7 @@ function simOut(){
 function vTools(d){
   const x=ui.sim;
   const inp=(k,l)=>'<div><label for="s_'+k+'">'+l+'</label><input id="s_'+k+'" data-sim="'+k+'" inputmode="decimal" value="'+x[k]+'"></div>';
-  let h='<h2>1. Máy tính lãi: dây này có đáng chơi?</h2><div class="card"><div class="grid2" style="margin:0;grid-template-columns:1fr 1fr;gap:8px">'+inp('M','Tiền một phần/kỳ')+inp('N','Số phần (3 đến 60)')+inp('frac','Thăm = % của trần')+inp('save','Lãi tiết kiệm %/năm')+inp('fee','Hoa hồng/kỳ')+inp('risk','Xác suất mất trắng %')+'</div><label for="s_period">Chu kỳ</label><select id="s_period" data-sim="period">'+Object.entries(PERIODS).map(([k,v])=>'<option value="'+k+'"'+(x.period===k?' selected':'')+'>'+v.label+'</option>').join('')+'</select></div><div id="simout">'+simOut()+'</div>';
+  let h=(WEB&&!view&&!demo?cloudBox():'')+'<h2>1. Máy tính lãi: dây này có đáng chơi?</h2><div class="card"><div class="grid2" style="margin:0;grid-template-columns:1fr 1fr;gap:8px">'+inp('M','Tiền một phần/kỳ')+inp('N','Số phần (3 đến 60)')+inp('frac','Thăm = % của trần')+inp('save','Lãi tiết kiệm %/năm')+inp('fee','Hoa hồng/kỳ')+inp('risk','Xác suất mất trắng %')+'</div><label for="s_period">Chu kỳ</label><select id="s_period" data-sim="period">'+Object.entries(PERIODS).map(([k,v])=>'<option value="'+k+'"'+(x.period===k?' selected':'')+'>'+v.label+'</option>').join('')+'</select></div><div id="simout">'+simOut()+'</div>';
   if(!d||view)return h;
   const total=d.M*nOf(d),mineDays=S().days.length,must=total>=1e8||mineDays>=2;
   h+='<h2>2. Kiểm tra pháp lý</h2><div class="card"><div class="item"><span>Giá trị các phần hụi một kỳ: <b>'+fmt(total)+'</b> · số dây trong app: <b>'+mineDays+'</b></span>'+(must?'<span class="bad">Phải thông báo UBND cấp xã</span>':'<span class="ok">Chưa tới ngưỡng thông báo</span>')+'</div><div class="item">Thỏa thuận dây hụi lập thành văn bản</div><div class="item">Có sổ hụi, cấp biên nhận khi góp và lĩnh</div><div class="item">Tiền thăm không vượt trần 20%/năm (app chặn khi bỏ thăm)</div><div class="muted">Mức phạt theo Điều 19 NĐ 282/2025 (từ 15/12/2025): 2 đến 5 triệu nếu thiếu thỏa thuận, sổ, biên nhận; 5 đến 10 triệu nếu không thông báo khi từ 100 triệu/kỳ hoặc từ 2 dây.</div></div>';
@@ -2806,7 +2889,20 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(
   else if(a==='copy')copy(v);
   else if(a==='copytx')copy($('#tx').value);
   else if(a==='backup')dl('sao-luu-hui-'+iso(today())+'.json',JSON.stringify({app:'hui-xom-minh',data:WEB?local.dump():Object.fromEntries(real.days.map(x=>{const b={...x};delete b.id;return ['hui/'+x.id,b]}))}));
-  else if(a==='mlink'){if(!WEB)return;const x=day(),m=member(x,v);packSlice(memberSlice(x,v,demo)).then(p=>textDoc('Link riêng của '+m.name,'Chào '+m.name+', đây là phần hụi của riêng bạn. Đừng chuyển link cho người khác.\n'+location.href.split('#')[0]+'#p='+p,'link-'+noMark(m.name)))}
+  else if(a==='mlink'){if(!WEB)return;const x=day(),m=member(x,v),base=location.href.split('#')[0],msg=u=>'Chào '+m.name+', đây là phần hụi của riêng bạn. Đừng chuyển link cho người khác.\n'+u;
+    if(cloud&&!demo){toast('Đang tạo link...');cloud.flush().then(()=>cloud.share('hui/'+x.id,v,memberSlice(x,v,false))).then(t=>{render();textDoc('Link riêng của '+m.name,msg(base+'#m='+t)+'\n(Link luôn cập nhật theo sổ. Chủ hụi thu hồi được bất cứ lúc nào.)','link-'+noMark(m.name))}).catch(e=>toast('Không tạo được link: '+((e&&e.message)||'lỗi mạng')))}
+    else packSlice(memberSlice(x,v,demo)).then(p=>textDoc('Link riêng của '+m.name,msg(base+'#p='+p),'link-'+noMark(m.name)))}
+  else if(a==='munlink'){if(!cloud)return;const x=day(),m=member(x,v);ask('Thu hồi link','Link riêng của '+m.name+' sẽ ngừng mở được ngay. Tạo lại link mới khi cần.',()=>cloud.unshare('hui/'+x.id,v).then(()=>{render();toast('Đã thu hồi link')}).catch(()=>toast('Chưa thu hồi được, thử lại.')))}
+  else if(a==='cl_in'||a==='cl_up'){const em=($('#cl_em').value||'').trim(),pw=$('#cl_pw').value||'';if(!/^\S+@\S+\.\S+$/.test(em))return toast('Nhập email đúng định dạng.');if(pw.length<8)return toast('Mật khẩu cần ít nhất 8 ký tự.');
+    b.disabled=true;toast(a==='cl_up'?'Đang tạo tài khoản...':'Đang đăng nhập...');
+    (a==='cl_up'?sbAuth.signUp(em,pw):sbAuth.signIn(em,pw)).then(async s=>{
+      if(!s){b.disabled=false;return modal('Kiểm tra email','<p style="margin:10px 0">Em đã gửi thư xác nhận tới '+esc(em)+'. Mở thư, bấm xác nhận, rồi quay lại đây bấm Đăng nhập.</p><div class="row"><button data-act="close">Đóng</button></div>')}
+      try{const c=await cloudBackend(s);const mine=local&&!local.cloud?local.dump():{};
+        const n=Object.keys(mine).filter(k=>k.startsWith('hui/')).length;
+        if(c.empty()&&n&&await new Promise(ok=>{modal('Chuyển sổ lên đám mây','<p style="margin:10px 0">Máy này đang có '+n+' dây hụi. Chuyển lên tài khoản '+esc(s.email)+'?</p><div class="row"><button id="c_y">Chuyển lên</button><button class="ghost" id="c_n">Để trống</button></div>');$('#c_y').onclick=()=>{closeM();ok(true)};$('#c_n').onclick=()=>{closeM();ok(false)}}))c.replace(clone(mine));
+        await c.flush();location.reload()}catch(e){sbSave(null);b.disabled=false;toast('Đăng nhập được nhưng chưa tải được sổ: '+e.message)}
+    }).catch(e=>{b.disabled=false;toast(e.message||'Không đăng nhập được.')})}
+  else if(a==='cl_out'){const go=()=>{sbAuth.signOut(cloud.sess).then(()=>location.reload())};if(cloud.status==='saving'||cloud.status==='err')cloud.flush().then(go);else go()}
   else if(a==='join'){const n=(ui.draft.join||'').trim();if(!n)return toast('Nhập tên của bạn.');saveMine('joins',{name:n.slice(0,60),at:iso(today())}).then(ok=>ok&&toast('Đã gửi yêu cầu'))}
   else if(!d)return;
   else if(a==='qr'){ui.payMid=v;render();$('#qrbox').scrollIntoView({behavior:'smooth'})}
@@ -2851,7 +2947,7 @@ function render(){
   const d=day();if(d)ui.dayId=d.id;
   const focus=document.activeElement&&document.activeElement.id,inMain=focus&&$('#main').contains(document.activeElement);
   $('#nav').innerHTML=TABS.map(t=>'<button data-act="tab" data-v="'+t[0]+'" class="'+(ui.tab===t[0]?'on':'')+'" aria-label="'+t[1]+'"><svg viewBox="0 0 24 24">'+ICON[t[0]]+'</svg>'+t[1]+'</button>').join('');
-  $('#slicers').innerHTML=(S().days.length?'<select class="slicer" data-chg="day" aria-label="Chọn dây hụi">'+S().days.map(x=>'<option value="'+x.id+'"'+(d&&x.id===d.id?' selected':'')+'>'+esc(x.name)+'</option>').join('')+'</select>':'')+(d?'<span class="badge g" style="align-self:center">'+(isAdmin()?'Chủ hụi':'Hụi viên')+'</span>':'');
+  $('#slicers').innerHTML=(S().days.length?'<select class="slicer" data-chg="day" aria-label="Chọn dây hụi">'+S().days.map(x=>'<option value="'+x.id+'"'+(d&&x.id===d.id?' selected':'')+'>'+esc(x.name)+'</option>').join('')+'</select>':'')+(d?'<span class="badge g" style="align-self:center">'+(isAdmin()?'Chủ hụi':'Hụi viên')+'</span>':'')+(cloud?'<span class="badge" style="align-self:center" title="Sổ đám mây">☁ '+({ok:'đã lưu',saving:'đang lưu',err:'lỗi lưu'}[cloud.status]||'')+'</span>':'');
   if(view||viewError){$('#slicers').innerHTML='';$('#nav').innerHTML='';$('#nav').hidden=true;
     $('#main').innerHTML=view?memberPage(view):'<div class="note">'+esc(viewError)+'</div>';drawQR();return}
   let h='';
@@ -2887,11 +2983,24 @@ function clean(d){if(!Array.isArray(d.members)||!d.members.length||!PERIODS[d.pe
 (async()=>{
   render();
   const use=n=>window.claude&&window.claude.use?window.claude.use(n).catch(()=>null):Promise.resolve(null);
-  if(WEB){local=localBackend();({db,user,downloads}=local);
-    if(location.hash.startsWith('#v='))viewError='Đây là link kiểu cũ. Nhờ chủ hụi gửi link riêng mới.';
-    else if(location.hash.startsWith('#p=')){try{view=checkSlice(await unpackDay(location.hash.slice(3)));if(!view)throw 0}catch(_){view=null;viewError='Link bị thiếu hoặc hỏng. Nhờ chủ hụi gửi lại.'}}
+  if(WEB){
+    const h=location.hash;
+    if(h.startsWith('#v='))viewError='Đây là link kiểu cũ. Nhờ chủ hụi gửi link riêng mới.';
+    else if(h.startsWith('#m=')){shareTok=h.slice(3);
+      try{view=checkSlice(await sbGetShare(shareTok));if(!view)throw 0}catch(e){view=null;viewError=e&&e.code==='net'?'Không có mạng. Mở lại link khi có mạng.':'Link này không còn hiệu lực. Nhờ chủ hụi gửi lại.'}
+      if(view){const again=()=>sbGetShare(shareTok).then(j=>{const n=checkSlice(j);if(n&&JSON.stringify(n)!==JSON.stringify(view)){view=n;render()}}).catch(()=>{});
+        document.addEventListener('visibilitychange',()=>{if(!document.hidden)again()});setInterval(again,120000)}}
+    else if(h.startsWith('#p=')){try{view=checkSlice(await unpackDay(h.slice(3)));if(!view)throw 0}catch(_){view=null;viewError='Link bị thiếu hoặc hỏng. Nhờ chủ hụi gửi lại.'}}
     if(view||viewError){booted=true;render();return}
-    addEventListener('hashchange',()=>{if(/^#[pv]=/.test(location.hash))location.reload()});
+    const sess=sbSess();
+    if(sess){try{cloud=await cloudBackend(sess)}catch(e){
+      if(e.status===400||e.status===401||e.status===403){sbSave(null);cloudMsg='Phiên đăng nhập hết hạn. Đăng nhập lại ở mục Đồ nghề để dùng sổ đám mây.'}
+      else{viewError='Không nối được sổ trên đám mây (kiểm tra mạng). Tải lại trang để thử lại.';booted=true;render();return}}}
+    local=cloud||localBackend();({db,user,downloads}=local);
+    if(cloud){cloud.onStatus=s=>{if(s==='err')toast('Chưa lưu được lên đám mây, đang thử lại.');render()};
+      cloud.afterSync=async paths=>{for(const p of paths){if(!/^hui\//.test(p)||!cloud.shares[p])continue;const x=real.days.find(z=>z.id===p.split('/')[1]);if(!x)continue;
+        const sl={};for(const mid of Object.keys(cloud.shares[p]))if(x.members.some(m=>m.id===mid))sl[mid]=memberSlice(x,mid,false);await cloud.pushShares(p,sl)}}}
+    addEventListener('hashchange',()=>{if(/^#[pvm]=/.test(location.hash))location.reload()});
   }else [db,user,downloads]=await Promise.all([use('db'),use('user'),use('downloads')]);
   if(user){admin=await user.canEdit();me=await user.id()}
   if(!db){booted=true;demo=true;mem=demoData();ui.dayId='demo';render();return}

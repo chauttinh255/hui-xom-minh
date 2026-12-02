@@ -1,5 +1,5 @@
 lib=open('src/vendor/qrcode.js').read()
-css=open('src/style.css').read(); core=open('src/core.js').read(); app=open('src/slice.js').read().split('if(typeof module')[0]+open('src/web.js').read()+open('src/member.js').read()+open('src/app.js').read()
+css=open('src/style.css').read(); core=open('src/core.js').read(); app=open('src/slice.js').read().split('if(typeof module')[0]+open('src/web.js').read()+open('src/sb.js').read()+open('src/member.js').read()+open('src/app.js').read()
 import base64,os
 # Có logo.png thật thì dùng, chưa có thì dùng chữ CTT tạm (logo.svg)
 logo=('<img class="ctt" alt="Logo Tinh Chau" src="data:image/png;base64,'+base64.b64encode(open('src/logo.png','rb').read()).decode()+'">') if os.path.exists('src/logo.png') else open('src/logo.svg').read().strip()
