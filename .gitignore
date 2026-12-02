@@ -1,0 +1,7 @@
+node_modules/
+__pycache__/
+*.png
+!src/logo.png
+*.jpg
+bk*.json
+.DS_Store
