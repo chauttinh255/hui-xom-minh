@@ -55,7 +55,7 @@ def handler(route):
                 for t in [t for t,s in st['shares'].items() if s['doc_path']==unquote(q['doc_path'][0][3:])]: st['shares'].pop(t)
             return route.fulfill(status=204,headers=CORS)
     route.fulfill(status=404,headers=CORS,body='{}')
-srv=subprocess.Popen(['python3','-m','http.server','8766','-d',ROOT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); time.sleep(1)
+srv=subprocess.Popen(['python3',os.environ['CSP_SERVER']] if os.environ.get('CSP_SERVER') else ['python3','-m','http.server','8766','-d',ROOT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); time.sleep(1)
 fails=[]
 def check(name,cond):
     print(('PASS ' if cond else 'FAIL ')+name)
