@@ -32,7 +32,7 @@ def handler(route):
         return ok({'msg':'Invalid Refresh Token'},400)
     if path=='/auth/v1/logout': return route.fulfill(status=204,headers=CORS)
     if path=='/rest/v1/rpc/get_share':
-        s=st['shares'].get(body['p_token']); return ok(s['slice'] if s and len(body['p_token'])>=32 else None)
+        s=st['shares'].get(body['p_token']); return ok(s['slice'] if s and len(body['p_token'])>=12 else None)
     if not uid: return ok({'message':'JWT required'},401)
     if path=='/rest/v1/hui_docs':
         d=st['docs'].setdefault(uid,{})
@@ -47,7 +47,7 @@ def handler(route):
         if rq.method=='POST':
             for t,s in mine.items():
                 if s['doc_path']==body['doc_path'] and s['member_id']==body['member_id']: s['slice']=body['slice']; return ok([{'token':t}],201)
-            t=(('%032x'%(len(st['shares'])+1))*2); st['shares'][t]={'owner':uid,'doc_path':body['doc_path'],'member_id':body['member_id'],'slice':body['slice']}; return ok([{'token':t}],201)
+            t='%012x'%(0xa1b2c3d4e5f6+len(st['shares'])); st['shares'][t]={'owner':uid,'doc_path':body['doc_path'],'member_id':body['member_id'],'slice':body['slice']}; return ok([{'token':t}],201)
         if rq.method=='PATCH': t=q['token'][0][3:]; st['shares'][t]['slice']=body['slice']; return route.fulfill(status=204,headers=CORS)
         if rq.method=='DELETE':
             if 'token' in q: st['shares'].pop(q['token'][0][3:],None)
@@ -85,7 +85,7 @@ try:
     A.click('#nav [data-v="bid"]'); A.select_option('#bm','m1'); A.fill('#ba','50000'); A.click('[data-act="bid"]'); A.wait_for_timeout(200); A.click('[data-act="open"]'); A.click('#yes'); A.wait_for_timeout(800)
     if A.is_visible('[data-act="partyoff"]'): A.click('[data-act="partyoff"]')
     A.click('#nav [data-v="members"]'); A.click('[data-act="mlink"][data-v="m3"]'); A.wait_for_selector('#tx'); txt=A.input_value('#tx')
-    m=re.search(r'#m=([0-9a-f]{64})',txt); check('link dạng #m=token 64 ký tự',bool(m)); tok=m.group(1); url=U+'#m='+tok
+    m=re.search(r'#m=([0-9a-f]{12})\b',txt); check('link ngắn dạng #m=token 12 ký tự',bool(m)); tok=m.group(1); url=U+'#m='+tok
     check('có nút Thu hồi sau khi tạo link',True); A.click('#modal [data-act="close"]'); check('nút Thu hồi',A.is_visible('[data-act="munlink"][data-v="m3"]'))
     sl=st['shares'][tok]['slice']; s=json.dumps(sl,ensure_ascii=False)
     check('slice chỉ chứa STK của người nhận kỳ','1111111111' not in s and '1111111112' not in s and '1111111110' in s)
@@ -123,7 +123,7 @@ try:
     check('thu hồi: token bị xóa trên máy chủ',tok not in st['shares'])
     M.reload(); M.wait_for_timeout(800); check('thu hồi: link cũ báo hết hiệu lực','không còn hiệu lực' in M.inner_text('#main'))
     # 8. Link giả / sai
-    cX,X=newpage(); X.goto(U+'#m='+('0'*64)); X.wait_for_timeout(700); check('token sai: báo lỗi, không lộ gì','không còn hiệu lực' in X.inner_text('#main'))
+    cX,X=newpage(); X.goto(U+'#m='+('0'*12)); X.wait_for_timeout(700); check('token sai: báo lỗi, không lộ gì','không còn hiệu lực' in X.inner_text('#main'))
     X.goto(U+'#m=abc'); X.wait_for_timeout(500); X.reload(); X.wait_for_timeout(600); check('token ngắn: báo lỗi','không còn hiệu lực' in X.inner_text('#main'))
     # 9. Đăng xuất
     A.click('#nav [data-v="tools"]'); A.click('[data-act="cl_out"]'); A.wait_for_timeout(1200)

@@ -11,7 +11,7 @@ create policy hui_docs_owner on public.hui_docs for all to authenticated
   using (owner = (select auth.uid())) with check (owner = (select auth.uid()));
 
 create table public.hui_shares (
-  token text primary key default replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''),
+  token text primary key default encode(extensions.gen_random_bytes(6), 'hex'),
   owner uuid not null default auth.uid() references auth.users(id) on delete cascade,
   doc_path text not null,
   member_id text not null check (member_id ~ '^m[0-9]+$'),
@@ -24,10 +24,10 @@ create policy hui_shares_owner on public.hui_shares for all to authenticated
   using (owner = (select auth.uid())) with check (owner = (select auth.uid()));
 create index hui_shares_owner_idx on public.hui_shares (owner, doc_path);
 
--- Hụi viên (chưa đăng nhập) chỉ gọi được hàm này, bằng token 64 ký tự, và chỉ nhận đúng phần của mình.
+-- Hụi viên (chưa đăng nhập) chỉ gọi được hàm này, bằng token 12 ký tự, và chỉ nhận đúng phần của mình.
 create or replace function public.get_share(p_token text) returns jsonb
 language sql stable security definer set search_path = '' as $$
-  select slice from public.hui_shares where token = p_token and length(p_token) >= 32
+  select slice from public.hui_shares where token = p_token and length(p_token) >= 12
 $$;
 revoke all on function public.get_share(text) from public, anon, authenticated;
 grant execute on function public.get_share(text) to anon, authenticated;
